@@ -6,6 +6,8 @@ services:
       - "127.0.0.1:8810:8080"
     environment:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID in .env}
+      ADSENSE_CLIENT: ${ADSENSE_CLIENT:-}
+      ADSENSE_SLOT: ${ADSENSE_SLOT:-}
     volumes:
       - data:/data
     read_only: true

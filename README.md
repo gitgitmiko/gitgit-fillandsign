@@ -16,6 +16,10 @@ echo 'GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com' > .env
 docker compose -p fillandsign up -d --build   # → 127.0.0.1:8810
 ```
 
+Iklan (opsional): isi `ADSENSE_CLIENT=ca-pub-…` dan `ADSENSE_SLOT=…` (ID unit iklan display) di `.env`, lalu jalankan ulang.
+Iklan hanya tampil di halaman awal dan dilepas saat PDF dibuka; `/ads.txt` dan CSP untuk AdSense aktif otomatis.
+Matikan *Auto ads* untuk situs ini di AdSense, karena Auto ads bisa menyisipkan iklan di halaman editor.
+
 Database ada di volume Docker `fillandsign_data`. Tunnel: `~/.cloudflared/config.yml` (layanan `cloudflared-webunime`)
 meneruskan `sign.gitgitdev.my.id` ke `127.0.0.1:8810`. DNS: CNAME `sign` → `<id-tunnel>.cfargotunnel.com` (proxied) di zona gitgitdev.my.id.
 

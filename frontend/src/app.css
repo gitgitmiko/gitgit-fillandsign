@@ -54,3 +54,4 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .msg { margin: 1rem 0 0; padding: 0.6rem 0.9rem; background: #eef2ff; color: #3730a3; border-radius: 10px; }
 
 footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 1rem; }
+footer a { color: inherit; }

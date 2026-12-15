@@ -5,6 +5,7 @@
   let googleBtn = $state();
   let user = $state(null);
   let clientId = $state('');
+  let ads = $state(null); // { client, slot } when AdSense is configured
   let saved = $state([]); // signatures stored on the server (logged in only)
   let msg = $state('');
 
@@ -26,6 +27,7 @@
     const me = await api('/api/me');
     user = me.user;
     clientId = me.google_client_id;
+    ads = me.ads;
     saved = user ? await api('/api/signatures') : [];
   }
 
@@ -93,7 +95,10 @@
 
 <main>
   {#if msg}<p class="msg" role="status">{msg}</p>{/if}
-  <PdfSigner loggedIn={!!user} {saved} onsave={saveSig} ondelete={deleteSig} />
+  <PdfSigner loggedIn={!!user} {ads} {saved} onsave={saveSig} ondelete={deleteSig} />
 </main>
 
-<footer>Dokumen PDF diproses di browser Anda dan tidak diunggah ke server. Tanda tangan tersimpan hanya bisa diakses akun Google Anda.</footer>
+<footer>
+  Dokumen PDF diproses di browser Anda dan tidak diunggah ke server. Tanda tangan tersimpan hanya bisa diakses akun Google Anda.
+  · <a href="/privacy.html">Kebijakan Privasi</a>
+</footer>

@@ -22,15 +22,58 @@ const COOKIE: &str = "__Host-sid";
 const SESSION_SECS: i64 = 30 * 24 * 3600;
 const MAX_PNG_BYTES: usize = 300 * 1024;
 const MAX_SIGS_PER_USER: i64 = 20;
-const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client; worker-src 'self'; \
-frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; \
-style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; \
-img-src 'self' data: blob: https://*.googleusercontent.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Content-Security-Policy; AdSense hosts are only allowed when ads are configured.
+fn csp(ads: bool) -> String {
+    let (script, frame, connect, img, font) = if ads {
+        (
+            " https://pagead2.googlesyndication.com https://*.googlesyndication.com https://partner.googleadservices.com \
+https://www.googletagservices.com https://adservice.google.com https://*.adtrafficquality.google \
+https://fundingchoicesmessages.google.com https://www.google.com https://www.gstatic.com",
+            " https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com \
+https://*.adtrafficquality.google https://fundingchoicesmessages.google.com",
+            " https://*.googlesyndication.com https://*.doubleclick.net https://*.adtrafficquality.google \
+https://fundingchoicesmessages.google.com https://www.google.com",
+            " https:", // ad creatives load images from many hosts
+            " https://fonts.gstatic.com",
+        )
+    } else {
+        ("", "", "", " https://*.googleusercontent.com", "")
+    };
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client{script}; worker-src 'self'; \
+frame-src https://accounts.google.com/gsi/{frame}; connect-src 'self' https://accounts.google.com/gsi/{connect}; \
+style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style https://fonts.googleapis.com; font-src 'self'{font}; \
+img-src 'self' data: blob:{img}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+}
+
+#[derive(Serialize, Clone)]
+struct Ads {
+    client: String, // ca-pub-XXXXXXXXXXXXXXXX
+    slot: String,   // display ad unit id
+}
+
+/// Reads optional AdSense config; both values must be present and well-formed, or ads stay off.
+fn parse_ads(client: Option<String>, slot: Option<String>) -> Result<Option<Ads>, String> {
+    match (client.filter(|c| !c.is_empty()), slot.filter(|s| !s.is_empty())) {
+        (None, None) => Ok(None),
+        (Some(client), Some(slot)) => {
+            let pub_ok = client.strip_prefix("ca-pub-").is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_digit()));
+            if !pub_ok || slot.is_empty() || !slot.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("ADSENSE_CLIENT must look like ca-pub-<16 digits> and ADSENSE_SLOT must be digits".into());
+            }
+            Ok(Some(Ads { client, slot }))
+        }
+        _ => Err("set both ADSENSE_CLIENT and ADSENSE_SLOT, or neither".into()),
+    }
+}
 
 struct AppState {
     // shortcut: one SQLite connection behind a mutex, fine for a small site; move to a pool if traffic grows.
     db: Mutex<Connection>,
     client_id: String,
+    ads: Option<Ads>,
     http: reqwest::Client,
     jwks: RwLock<Option<(JwkSet, Instant)>>,
 }
@@ -141,7 +184,7 @@ async fn me(State(st): State<St>, user: Option<User>) -> R<Json<Value>> {
             .map_err(ise)?
         }
     };
-    Ok(Json(json!({"user": profile, "google_client_id": st.client_id})))
+    Ok(Json(json!({"user": profile, "google_client_id": st.client_id, "ads": st.ads})))
 }
 
 #[derive(Deserialize)]
@@ -252,6 +295,12 @@ async fn delete_sig(State(st): State<St>, User(uid): User, Path(id): Path<i64>) 
     Ok(if n == 1 { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
 }
 
+async fn ads_txt(State(st): State<St>) -> R<String> {
+    let ads = st.ads.as_ref().ok_or((StatusCode::NOT_FOUND, "not found"))?;
+    // f08c47fec0942fa0 is Google's fixed certification authority id for ads.txt.
+    Ok(format!("google.com, {}, DIRECT, f08c47fec0942fa0\n", ads.client.trim_start_matches("ca-")))
+}
+
 fn open_db(path: &str) -> Connection {
     let db = Connection::open(path).expect("open db");
     db.execute_batch(
@@ -266,9 +315,11 @@ fn open_db(path: &str) -> Connection {
 }
 
 fn app(st: St, static_dir: &str) -> Router {
+    let csp = HeaderValue::from_str(&csp(st.ads.is_some())).expect("valid csp");
     let h = |name: HeaderName, v: &'static str| SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(v));
     let api = Router::new()
         .route("/api/me", get(me))
+        .route("/ads.txt", get(ads_txt))
         .route("/api/auth/google", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/signatures", get(list_sigs).post(save_sig))
@@ -283,7 +334,7 @@ fn app(st: St, static_dir: &str) -> Router {
         .nest("/assets", assets)
         .fallback_service(ServeDir::new(static_dir))
         .layer(DefaultBodyLimit::max(512 * 1024))
-        .layer(h(header::CONTENT_SECURITY_POLICY, CSP))
+        .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, csp))
         .layer(h(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(h(header::REFERRER_POLICY, "strict-origin-when-cross-origin"))
         .layer(h(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"))
@@ -299,6 +350,7 @@ async fn main() {
     let st = Arc::new(AppState {
         db: Mutex::new(open_db(&env("DB_PATH", "data.db"))),
         client_id,
+        ads: parse_ads(std::env::var("ADSENSE_CLIENT").ok(), std::env::var("ADSENSE_SLOT").ok()).expect("adsense config"),
         http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
         jwks: RwLock::new(None),
     });
@@ -322,11 +374,25 @@ mod tests {
         assert_eq!(parse_png(&"A".repeat(MAX_PNG_BYTES * 2)).unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    #[test]
+    fn ads_config() {
+        let s = |v: &str| Some(v.to_string());
+        assert!(parse_ads(None, None).unwrap().is_none());
+        assert!(parse_ads(s(""), s("")).unwrap().is_none());
+        assert_eq!(parse_ads(s("ca-pub-1234567890123456"), s("987")).unwrap().unwrap().slot, "987");
+        assert!(parse_ads(s("ca-pub-1234567890123456"), None).is_err());
+        assert!(parse_ads(s("pub-1234567890123456"), s("1")).is_err());
+        assert!(parse_ads(s("ca-pub-123; script-src *"), s("1")).is_err());
+        assert!(parse_ads(s("ca-pub-1234567890123456"), s("12a")).is_err());
+        assert!(!csp(false).contains("googlesyndication") && csp(true).contains("googlesyndication"));
+    }
+
     #[tokio::test]
     async fn rejects_forged_google_token() {
         let st = AppState {
             db: Mutex::new(open_db(":memory:")),
             client_id: "x".into(),
+            ads: None,
             http: reqwest::Client::new(),
             jwks: RwLock::new(None),
         };

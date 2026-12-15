@@ -4,11 +4,12 @@
   import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
   import { PDFDocument, degrees } from '@cantoo/pdf-lib';
   import SignatureDialog from './SignatureDialog.svelte';
+  import AdSlot from './AdSlot.svelte';
 
   GlobalWorkerOptions.workerSrc = workerUrl;
 
-  /** @type {{ loggedIn: boolean, saved: { id: number, data_url: string }[], onsave: (url: string) => Promise<any>, ondelete: (id: number) => Promise<void> }} */
-  let { loggedIn, saved, onsave, ondelete } = $props();
+  /** @type {{ loggedIn: boolean, ads: { client: string, slot: string } | null, saved: { id: number, data_url: string }[], onsave: (url: string) => Promise<any>, ondelete: (id: number) => Promise<void> }} */
+  let { loggedIn, ads, saved, onsave, ondelete } = $props();
 
   let drafts = $state([]); // guest signatures: memory only, gone when the page closes
   const signatures = $derived([...drafts, ...saved]);
@@ -266,6 +267,8 @@
     {#if !loggedIn}
       <p class="hint tip">Login dengan Google (kanan atas) agar tanda tangan tersimpan dan bisa dipakai lagi. Tanpa login, Anda perlu membuat tanda tangan setiap kali.</p>
     {/if}
+    <!-- Ads live only on this landing card: it unmounts as soon as a PDF is opened. -->
+    {#if ads}<AdSlot client={ads.client} slot={ads.slot} />{/if}
   </section>
 {:else}
   <section class="card bar">
