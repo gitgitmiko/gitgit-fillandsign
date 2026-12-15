@@ -26,6 +26,8 @@
 </aside>
 
 <style>
+  /* AdSense marks a slot it could not fill; hide it rather than show an empty labelled box */
+  .ad:has(:global(ins[data-ad-status='unfilled'])) { display: none; }
   .ad { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--border); min-height: 100px; }
   small { display: block; margin-bottom: 0.4rem; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; }
 </style>
