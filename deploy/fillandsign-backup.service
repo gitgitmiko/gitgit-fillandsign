@@ -1,0 +1,6 @@
+[Unit]
+Description=Fill & Sign database backup to /mnt/data
+
+[Service]
+Type=oneshot
+ExecStart=/home/gitgitmiko/github-repos/gitgit-fillandsign/deploy/backup.sh

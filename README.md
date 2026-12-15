@@ -23,12 +23,33 @@ Matikan *Auto ads* untuk situs ini di AdSense, karena Auto ads bisa menyisipkan 
 Database ada di volume Docker `fillandsign_data`. Tunnel: `~/.cloudflared/config.yml` (layanan `cloudflared-webunime`)
 meneruskan `sign.gitgitdev.my.id` ke `127.0.0.1:8810`. DNS: CNAME `sign` → `<id-tunnel>.cfargotunnel.com` (proxied) di zona gitgitdev.my.id.
 
+## Backup
+
+`deploy/backup.sh` membuat snapshot database (`VACUUM INTO`, aman saat app berjalan), memeriksa integritasnya, lalu
+menyimpannya di `/mnt/data/backups/fillandsign/fillandsign-YYYY-MM-DD.db` (HDD terpisah dari disk sistem; berhenti kalau
+`/mnt/data` tidak ter-mount). Backup lebih lama dari 30 hari dihapus. Jadwal: setiap hari 02:17 lewat timer systemd user.
+
+```sh
+cp deploy/fillandsign-backup.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now fillandsign-backup.timer
+```
+
+Restore: hentikan app, salin backup ke volume sebagai `fillandsign.db`, lalu jalankan lagi:
+
+```sh
+docker compose -p fillandsign stop
+docker run --rm -v fillandsign_data:/data -v /mnt/data/backups/fillandsign:/b alpine \
+  sh -c 'cp /b/fillandsign-YYYY-MM-DD.db /data/fillandsign.db && rm -f /data/fillandsign.db-wal /data/fillandsign.db-shm && chown 65532:65532 /data/fillandsign.db'
+docker compose -p fillandsign start
+```
+
 ## Keamanan
 
 - Login: ID token Google Identity Services diverifikasi di server (tanda tangan JWKS Google, `aud`, `iss`, `exp`, email terverifikasi).
 - Sesi: cookie `__Host-sid` acak 256-bit, HttpOnly, Secure, SameSite=Strict. Di DB hanya disimpan hash SHA-256-nya. Berlaku 30 hari.
 - Setiap query tanda tangan dibatasi ke `user_id` pemilik. Upload wajib PNG, divalidasi lewat magic bytes, ukurannya dibatasi.
-- Header CSP, HSTS, nosniff, dan COOP. Container read-only, non-root, tanpa capability.
+- Header CSP, HSTS, nosniff, COOP, dan Permissions-Policy. Container read-only, non-root, tanpa capability.
+- Rate limit: 30 request tulis (POST/DELETE) per menit per IP (`CF-Connecting-IP`), selebihnya 429.
 
 ## Test
 

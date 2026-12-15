@@ -1,7 +1,9 @@
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, Path, State},
-    http::{HeaderName, HeaderValue, StatusCode, header, request::Parts},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +25,7 @@ const COOKIE: &str = "__Host-sid";
 const SESSION_SECS: i64 = 30 * 24 * 3600;
 const MAX_PNG_BYTES: usize = 300 * 1024;
 const MAX_SIGS_PER_USER: i64 = 20;
+const WRITES_PER_MINUTE: u32 = 30; // per client IP, for POST/DELETE
 
 /// Content-Security-Policy; AdSense hosts are only allowed when ads are configured.
 fn csp(ads: bool) -> String {
@@ -76,6 +80,38 @@ struct AppState {
     ads: Option<Ads>,
     http: reqwest::Client,
     jwks: RwLock<Option<(JwkSet, Instant)>>,
+    limiter: Mutex<Limiter>,
+}
+
+/// Fixed one-minute window of write requests per client IP.
+#[derive(Default)]
+struct Limiter {
+    minute: u64,
+    hits: HashMap<String, u32>,
+}
+
+impl Limiter {
+    fn allow(&mut self, ip: &str, minute: u64) -> bool {
+        if self.minute != minute {
+            self.minute = minute;
+            self.hits.clear(); // keeps memory bounded to one minute of clients
+        }
+        let n = self.hits.entry(ip.to_string()).or_insert(0);
+        *n += 1;
+        *n <= WRITES_PER_MINUTE
+    }
+}
+
+async fn rate_limit(State(st): State<St>, req: Request, next: Next) -> Response {
+    if req.method() == Method::GET || req.method() == Method::HEAD {
+        return next.run(req).await;
+    }
+    // The port only listens on 127.0.0.1 behind the Cloudflare tunnel, so CF-Connecting-IP is set by Cloudflare.
+    let ip = req.headers().get("cf-connecting-ip").and_then(|v| v.to_str().ok()).unwrap_or("local").to_string();
+    if !st.limiter.lock().unwrap().allow(&ip, now() as u64 / 60) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests, try again in a minute").into_response();
+    }
+    next.run(req).await
 }
 type St = Arc<AppState>;
 type R<T> = Result<T, (StatusCode, &'static str)>;
@@ -324,6 +360,7 @@ fn app(st: St, static_dir: &str) -> Router {
         .route("/api/auth/logout", post(logout))
         .route("/api/signatures", get(list_sigs).post(save_sig))
         .route("/api/signatures/{id}", delete(delete_sig))
+        .layer(middleware::from_fn_with_state(st.clone(), rate_limit))
         .layer(h(header::CACHE_CONTROL, "no-store"));
     // Vite puts content hashes in /assets file names, so they never change; everything else must revalidate.
     let assets = Router::new()
@@ -336,6 +373,7 @@ fn app(st: St, static_dir: &str) -> Router {
         .layer(DefaultBodyLimit::max(512 * 1024))
         .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, csp))
         .layer(h(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(h(HeaderName::from_static("permissions-policy"), "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()"))
         .layer(h(header::REFERRER_POLICY, "strict-origin-when-cross-origin"))
         .layer(h(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"))
         .layer(h(HeaderName::from_static("cross-origin-opener-policy"), "same-origin-allow-popups"))
@@ -346,6 +384,15 @@ fn app(st: St, static_dir: &str) -> Router {
 #[tokio::main]
 async fn main() {
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    // `fillandsign backup <file>`: consistent snapshot of the live database (safe while the server runs).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("backup") {
+        let dest = args.get(2).expect("usage: fillandsign backup <file>");
+        let _ = std::fs::remove_file(dest); // VACUUM INTO refuses to overwrite
+        open_db(&env("DB_PATH", "data.db")).execute("VACUUM INTO ?1", [dest]).expect("backup failed");
+        println!("backup written to {dest}");
+        return;
+    }
     let client_id = std::env::var("GOOGLE_CLIENT_ID").expect("GOOGLE_CLIENT_ID must be set");
     let st = Arc::new(AppState {
         db: Mutex::new(open_db(&env("DB_PATH", "data.db"))),
@@ -353,6 +400,7 @@ async fn main() {
         ads: parse_ads(std::env::var("ADSENSE_CLIENT").ok(), std::env::var("ADSENSE_SLOT").ok()).expect("adsense config"),
         http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
         jwks: RwLock::new(None),
+        limiter: Mutex::new(Limiter::default()),
     });
     let addr = env("BIND", "0.0.0.0:8080");
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
@@ -387,6 +435,30 @@ mod tests {
         assert!(!csp(false).contains("googlesyndication") && csp(true).contains("googlesyndication"));
     }
 
+    #[test]
+    fn rate_limiter() {
+        let mut l = Limiter::default();
+        for _ in 0..WRITES_PER_MINUTE {
+            assert!(l.allow("1.1.1.1", 10));
+        }
+        assert!(!l.allow("1.1.1.1", 10));
+        assert!(l.allow("2.2.2.2", 10)); // other clients unaffected
+        assert!(l.allow("1.1.1.1", 11)); // new minute resets
+    }
+
+    #[test]
+    fn backup_snapshot() {
+        let dir = std::env::temp_dir().join(format!("fs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dest) = (dir.join("a.db"), dir.join("b.db"));
+        let db = open_db(src.to_str().unwrap());
+        db.execute("INSERT INTO users (google_sub, email) VALUES ('s', 'e')", []).unwrap();
+        db.execute("VACUUM INTO ?1", [dest.to_str().unwrap()]).unwrap();
+        let n: i64 = Connection::open(&dest).unwrap().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn rejects_forged_google_token() {
         let st = AppState {
@@ -395,6 +467,7 @@ mod tests {
             ads: None,
             http: reqwest::Client::new(),
             jwks: RwLock::new(None),
+            limiter: Mutex::new(Limiter::default()),
         };
         assert!(verify_google(&st, "not.a.jwt").await.is_err());
     }

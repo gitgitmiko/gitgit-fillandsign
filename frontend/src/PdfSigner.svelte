@@ -250,7 +250,7 @@
 
 {#if !pages.length}
   <section class="card intro">
-    <h1>Tanda tangani dokumen PDF</h1>
+    <h1>Tanda tangani dokumen PDF online, gratis</h1>
     <ol class="steps">
       <li><b>Upload</b> dokumen PDF</li>
       <li><b>{loggedIn ? 'Pilih' : 'Buat'}</b> tanda tangan{loggedIn ? ' tersimpan atau buat baru' : ''}</li>
@@ -269,6 +269,14 @@
     {/if}
     <!-- Ads live only on this landing card: it unmounts as soon as a PDF is opened. -->
     {#if ads}<AdSlot client={ads.client} slot={ads.slot} />{/if}
+  </section>
+
+  <section class="card faq">
+    <h2>Pertanyaan umum</h2>
+    <details><summary>Apakah dokumen saya diunggah ke server?</summary><p>Tidak. PDF dibuka dan ditandatangani di perangkat Anda sendiri, lalu langsung diunduh ke perangkat Anda.</p></details>
+    <details><summary>Apakah perlu login?</summary><p>Tidak wajib. Login dengan Google hanya diperlukan jika Anda ingin menyimpan tanda tangan untuk dipakai lagi.</p></details>
+    <details><summary>Apakah gratis?</summary><p>Ya, gratis dan tanpa instal aplikasi. Bisa dipakai di HP maupun komputer.</p></details>
+    <details><summary>Apakah PDF hasilnya bisa dibuka di aplikasi lain?</summary><p>Bisa. Hasilnya PDF standar dengan tanda tangan sebagai gambar, bisa dibuka di Adobe Reader, browser, atau aplikasi PDF lain.</p></details>
   </section>
 {:else}
   <section class="card bar">
@@ -316,6 +324,10 @@
 
 <style>
   .intro h1 { margin-bottom: 1rem; }
+  .faq h2 { margin-bottom: 0.75rem; }
+  .faq details { border-top: 1px solid var(--border); padding: 0.7rem 0; }
+  .faq summary { cursor: pointer; font-weight: 600; }
+  .faq p { margin: 0.5rem 0 0; color: var(--muted); line-height: 1.55; }
   .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.6rem; padding: 0; margin: 0 0 1.25rem; list-style: none; counter-reset: s; }
   .steps li { counter-increment: s; background: #f9fafb; border: 1px solid var(--border); border-radius: 12px; padding: 0.7rem 0.8rem; font-size: 0.92rem; }
   .steps li::before { content: counter(s); display: inline-grid; place-items: center; width: 22px; height: 22px; margin-right: 0.45rem; border-radius: 50%; background: var(--primary); color: #fff; font-size: 0.8rem; font-weight: 700; }

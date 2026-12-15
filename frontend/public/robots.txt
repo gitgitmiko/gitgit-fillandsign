@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sign.gitgitdev.my.id/sitemap.xml

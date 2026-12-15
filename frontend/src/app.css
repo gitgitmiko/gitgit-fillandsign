@@ -55,3 +55,4 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 1rem; }
 footer a { color: inherit; }
+.seo { max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; } /* static crawler copy in index.html */
