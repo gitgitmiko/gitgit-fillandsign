@@ -1,0 +1,335 @@
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Path, State},
+    http::{HeaderName, HeaderValue, StatusCode, header, request::Parts},
+    routing::{delete, get, post},
+};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::RwLock;
+use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+
+const COOKIE: &str = "__Host-sid";
+const SESSION_SECS: i64 = 30 * 24 * 3600;
+const MAX_PNG_BYTES: usize = 300 * 1024;
+const MAX_SIGS_PER_USER: i64 = 20;
+const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client; worker-src 'self'; \
+frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; \
+style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; \
+img-src 'self' data: blob: https://*.googleusercontent.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+struct AppState {
+    // shortcut: one SQLite connection behind a mutex, fine for a small site; move to a pool if traffic grows.
+    db: Mutex<Connection>,
+    client_id: String,
+    http: reqwest::Client,
+    jwks: RwLock<Option<(JwkSet, Instant)>>,
+}
+type St = Arc<AppState>;
+type R<T> = Result<T, (StatusCode, &'static str)>;
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
+fn ise<E: std::fmt::Display>(e: E) -> (StatusCode, &'static str) {
+    eprintln!("internal error: {e}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+fn hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Logged-in user id, resolved from the session cookie.
+struct User(i64);
+
+impl FromRequestParts<St> for User {
+    type Rejection = (StatusCode, &'static str);
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> R<Self> {
+        let jar = CookieJar::from_headers(&parts.headers);
+        let token = jar.get(COOKIE).ok_or((StatusCode::UNAUTHORIZED, "not logged in"))?;
+        let db = st.db.lock().unwrap();
+        db.query_row(
+            "SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            params![hash(token.value()), now()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ise)?
+        .map(User)
+        .ok_or((StatusCode::UNAUTHORIZED, "not logged in"))
+    }
+}
+
+impl axum::extract::OptionalFromRequestParts<St> for User {
+    type Rejection = (StatusCode, &'static str);
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> R<Option<Self>> {
+        match <User as FromRequestParts<St>>::from_request_parts(parts, st).await {
+            Ok(u) => Ok(Some(u)),
+            Err((StatusCode::UNAUTHORIZED, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GoogleClaims {
+    sub: String,
+    email: String,
+    #[serde(default)]
+    email_verified: bool,
+    name: Option<String>,
+    picture: Option<String>,
+}
+
+async fn google_key(st: &AppState, kid: &str, force: bool) -> R<Option<DecodingKey>> {
+    if !force {
+        if let Some((set, at)) = st.jwks.read().await.as_ref() {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return set.find(kid).map(DecodingKey::from_jwk).transpose().map_err(ise);
+            }
+        }
+    }
+    let set: JwkSet = st
+        .http
+        .get("https://www.googleapis.com/oauth2/v3/certs")
+        .send()
+        .await
+        .map_err(ise)?
+        .json()
+        .await
+        .map_err(ise)?;
+    let key = set.find(kid).map(DecodingKey::from_jwk).transpose().map_err(ise);
+    *st.jwks.write().await = Some((set, Instant::now()));
+    key
+}
+
+/// Verifies a Google ID token: signature (Google JWKS), audience, issuer, expiry, verified email.
+async fn verify_google(st: &AppState, token: &str) -> R<GoogleClaims> {
+    let bad = (StatusCode::UNAUTHORIZED, "invalid google token");
+    let kid = jsonwebtoken::decode_header(token).map_err(|_| bad)?.kid.ok_or(bad)?;
+    let key = match google_key(st, &kid, false).await? {
+        Some(k) => k,
+        None => google_key(st, &kid, true).await?.ok_or(bad)?, // Google rotated keys
+    };
+    let mut v = Validation::new(Algorithm::RS256);
+    v.set_audience(&[&st.client_id]);
+    v.set_issuer(&["accounts.google.com", "https://accounts.google.com"]);
+    let claims = jsonwebtoken::decode::<GoogleClaims>(token, &key, &v).map_err(|_| bad)?.claims;
+    if !claims.email_verified {
+        return Err(bad);
+    }
+    Ok(claims)
+}
+
+async fn me(State(st): State<St>, user: Option<User>) -> R<Json<Value>> {
+    let profile = match user {
+        None => Value::Null,
+        Some(User(id)) => {
+            let db = st.db.lock().unwrap();
+            db.query_row("SELECT email, name, picture FROM users WHERE id = ?1", [id], |r| {
+                Ok(json!({"email": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?, "picture": r.get::<_, Option<String>>(2)?}))
+            })
+            .map_err(ise)?
+        }
+    };
+    Ok(Json(json!({"user": profile, "google_client_id": st.client_id})))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    credential: String,
+}
+
+async fn login(State(st): State<St>, jar: CookieJar, Json(req): Json<LoginReq>) -> R<(CookieJar, StatusCode)> {
+    let c = verify_google(&st, &req.credential).await?;
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    {
+        let db = st.db.lock().unwrap();
+        let uid: i64 = db
+            .query_row(
+                "INSERT INTO users (google_sub, email, name, picture) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(google_sub) DO UPDATE SET email = excluded.email, name = excluded.name, picture = excluded.picture
+                 RETURNING id",
+                params![c.sub, c.email, c.name, c.picture],
+                |r| r.get(0),
+            )
+            .map_err(ise)?;
+        db.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now()]).map_err(ise)?;
+        db.execute(
+            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
+            params![hash(&token), uid, now() + SESSION_SECS],
+        )
+        .map_err(ise)?;
+    }
+    let cookie = Cookie::build((COOKIE, token))
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Strict) // cross-site requests never carry the session: CSRF protection
+        .max_age(time::Duration::seconds(SESSION_SECS));
+    Ok((jar.add(cookie), StatusCode::NO_CONTENT))
+}
+
+async fn logout(State(st): State<St>, jar: CookieJar) -> R<(CookieJar, StatusCode)> {
+    if let Some(c) = jar.get(COOKIE) {
+        st.db.lock().unwrap().execute("DELETE FROM sessions WHERE token_hash = ?1", [hash(c.value())]).map_err(ise)?;
+    }
+    Ok((jar.remove(Cookie::build(COOKIE).path("/")), StatusCode::NO_CONTENT))
+}
+
+#[derive(Serialize)]
+struct Sig {
+    id: i64,
+    created_at: i64,
+    data_url: String,
+}
+
+async fn list_sigs(State(st): State<St>, User(uid): User) -> R<Json<Vec<Sig>>> {
+    let db = st.db.lock().unwrap();
+    let mut q = db
+        .prepare("SELECT id, created_at, png FROM signatures WHERE user_id = ?1 ORDER BY id DESC")
+        .map_err(ise)?;
+    let rows = q
+        .query_map([uid], |r| {
+            Ok(Sig {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                data_url: format!("data:image/png;base64,{}", B64.encode(r.get::<_, Vec<u8>>(2)?)),
+            })
+        })
+        .map_err(ise)?
+        .collect::<Result<_, _>>()
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+/// Accepts a PNG as a data URL or bare base64; rejects anything that is not a PNG or too large.
+fn parse_png(input: &str) -> R<Vec<u8>> {
+    let b64 = input.strip_prefix("data:image/png;base64,").unwrap_or(input);
+    if b64.len() > MAX_PNG_BYTES * 4 / 3 + 4 {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "signature too large"));
+    }
+    let bytes = B64.decode(b64).map_err(|_| (StatusCode::BAD_REQUEST, "invalid base64"))?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err((StatusCode::BAD_REQUEST, "not a png"));
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct SaveReq {
+    png: String,
+}
+
+async fn save_sig(State(st): State<St>, User(uid): User, Json(req): Json<SaveReq>) -> R<(StatusCode, Json<Value>)> {
+    let png = parse_png(&req.png)?;
+    let db = st.db.lock().unwrap();
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM signatures WHERE user_id = ?1", [uid], |r| r.get(0)).map_err(ise)?;
+    if count >= MAX_SIGS_PER_USER {
+        return Err((StatusCode::CONFLICT, "signature limit reached, delete one first"));
+    }
+    db.execute("INSERT INTO signatures (user_id, png, created_at) VALUES (?1, ?2, ?3)", params![uid, png, now()])
+        .map_err(ise)?;
+    Ok((StatusCode::CREATED, Json(json!({"id": db.last_insert_rowid()}))))
+}
+
+async fn delete_sig(State(st): State<St>, User(uid): User, Path(id): Path<i64>) -> R<StatusCode> {
+    let n = st
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM signatures WHERE id = ?1 AND user_id = ?2", params![id, uid])
+        .map_err(ise)?;
+    Ok(if n == 1 { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
+}
+
+fn open_db(path: &str) -> Connection {
+    let db = Connection::open(path).expect("open db");
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, google_sub TEXT NOT NULL UNIQUE, email TEXT NOT NULL, name TEXT, picture TEXT);
+         CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS signatures (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, png BLOB NOT NULL, created_at INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS signatures_user ON signatures(user_id);",
+    )
+    .expect("migrate db");
+    db
+}
+
+fn app(st: St, static_dir: &str) -> Router {
+    let h = |name: HeaderName, v: &'static str| SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(v));
+    let api = Router::new()
+        .route("/api/me", get(me))
+        .route("/api/auth/google", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/signatures", get(list_sigs).post(save_sig))
+        .route("/api/signatures/{id}", delete(delete_sig))
+        .layer(h(header::CACHE_CONTROL, "no-store"));
+    // Vite puts content hashes in /assets file names, so they never change; everything else must revalidate.
+    let assets = Router::new()
+        .fallback_service(ServeDir::new(format!("{static_dir}/assets")))
+        .layer(h(header::CACHE_CONTROL, "public, max-age=31536000, immutable"));
+    Router::new()
+        .merge(api)
+        .nest("/assets", assets)
+        .fallback_service(ServeDir::new(static_dir))
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .layer(h(header::CONTENT_SECURITY_POLICY, CSP))
+        .layer(h(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(h(header::REFERRER_POLICY, "strict-origin-when-cross-origin"))
+        .layer(h(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"))
+        .layer(h(HeaderName::from_static("cross-origin-opener-policy"), "same-origin-allow-popups"))
+        .layer(h(header::CACHE_CONTROL, "no-cache"))
+        .with_state(st)
+}
+
+#[tokio::main]
+async fn main() {
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let client_id = std::env::var("GOOGLE_CLIENT_ID").expect("GOOGLE_CLIENT_ID must be set");
+    let st = Arc::new(AppState {
+        db: Mutex::new(open_db(&env("DB_PATH", "data.db"))),
+        client_id,
+        http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
+        jwks: RwLock::new(None),
+    });
+    let addr = env("BIND", "0.0.0.0:8080");
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    println!("listening on {addr}");
+    axum::serve(listener, app(st, &env("STATIC_DIR", "static"))).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_validation() {
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"rest"].concat();
+        assert_eq!(parse_png(&format!("data:image/png;base64,{}", B64.encode(&png))).unwrap(), png);
+        assert_eq!(parse_png(&B64.encode(&png)).unwrap(), png);
+        assert_eq!(parse_png(&B64.encode(b"<svg onload=alert(1)>")).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(parse_png("!!!").unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(parse_png(&"A".repeat(MAX_PNG_BYTES * 2)).unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn rejects_forged_google_token() {
+        let st = AppState {
+            db: Mutex::new(open_db(":memory:")),
+            client_id: "x".into(),
+            http: reqwest::Client::new(),
+            jwks: RwLock::new(None),
+        };
+        assert!(verify_google(&st, "not.a.jwt").await.is_err());
+    }
+}
