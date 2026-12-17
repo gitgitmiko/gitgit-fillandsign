@@ -1,11 +1,13 @@
 <script>
   import SignaturePad from 'signature_pad';
+  import { fileToSignature } from './removeBg.js';
 
   /** @type {{ loggedIn: boolean, onconfirm: (dataUrl: string) => Promise<void> | void }} */
   let { loggedIn, onconfirm } = $props();
 
   let dialog = $state();
   let canvas = $state();
+  let fileInput = $state();
   let pad;
   let empty = $state(true);
   let color = $state('#111827');
@@ -45,10 +47,10 @@
     pad.penColor = c;
   }
 
-  async function confirm() {
+  async function confirm(file) {
     busy = true;
     try {
-      await onconfirm(pad.toDataURL('image/png'));
+      await onconfirm(file ? await fileToSignature(file) : pad.toDataURL('image/png'));
       dialog.close();
     } catch (e) {
       error = e.message;
@@ -61,7 +63,7 @@
 <dialog bind:this={dialog} aria-labelledby="sig-title">
   <h2 id="sig-title">Buat tanda tangan</h2>
   <p class="hint">
-    Gambar dengan mouse, jari, atau stylus.
+    Gambar dengan mouse, jari, atau stylus — atau unggah foto tanda tangan di kertas putih (latarnya otomatis dibuat transparan).
     {#if !loggedIn}Tanpa login, tanda tangan ini tidak disimpan dan hilang saat halaman ditutup.{/if}
   </p>
 
@@ -78,6 +80,8 @@
       {/each}
     </div>
     <div class="actions">
+      <button class="ghost" onclick={() => fileInput.click()} disabled={busy}>Unggah gambar</button>
+      <input bind:this={fileInput} type="file" accept="image/*" hidden onchange={(e) => { const f = e.currentTarget.files[0]; e.currentTarget.value = ''; if (f) confirm(f); }} />
       <button class="ghost" onclick={undo} disabled={empty}>Urungkan</button>
       <button class="ghost" onclick={clear} disabled={empty}>Bersihkan</button>
     </div>
@@ -86,7 +90,7 @@
 
   <div class="footer">
     <button class="ghost" onclick={() => dialog.close()}>Batal</button>
-    <button class="primary" onclick={confirm} disabled={empty || busy}>
+    <button class="primary" onclick={() => confirm()} disabled={empty || busy}>
       {busy ? 'Menyimpan…' : loggedIn ? 'Simpan & pakai' : 'Pakai'}
     </button>
   </div>
