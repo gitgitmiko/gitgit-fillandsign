@@ -3,7 +3,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
@@ -337,6 +337,15 @@ async fn ads_txt(State(st): State<St>) -> R<String> {
     Ok(format!("google.com, {}, DIRECT, f08c47fec0942fa0\n", ads.client.trim_start_matches("ca-")))
 }
 
+/// AdSense site verification reads the raw HTML, so the loader tag must be in <head>, not added later by JS.
+/// data-adsense lets AdSlot.svelte see it is already loaded. `client` is validated by parse_ads.
+fn with_ad_script(html: &str, client: &str) -> String {
+    let tag = format!(
+        "<script async data-adsense src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client={client}\" crossorigin=\"anonymous\"></script>\n  </head>"
+    );
+    html.replacen("</head>", &tag, 1)
+}
+
 fn open_db(path: &str) -> Connection {
     let db = Connection::open(path).expect("open db");
     db.execute_batch(
@@ -366,8 +375,13 @@ fn app(st: St, static_dir: &str) -> Router {
     let assets = Router::new()
         .fallback_service(ServeDir::new(format!("{static_dir}/assets")))
         .layer(h(header::CACHE_CONTROL, "public, max-age=31536000, immutable"));
-    Router::new()
-        .merge(api)
+    let mut root = Router::new().merge(api);
+    if let (Some(ads), Ok(html)) = (&st.ads, std::fs::read_to_string(format!("{static_dir}/index.html"))) {
+        let page = Html(with_ad_script(&html, &ads.client));
+        let index = get(move || async move { page });
+        root = root.route("/", index.clone()).route("/index.html", index);
+    }
+    root
         .nest("/assets", assets)
         .fallback_service(ServeDir::new(static_dir))
         .layer(DefaultBodyLimit::max(512 * 1024))
@@ -433,6 +447,8 @@ mod tests {
         assert!(parse_ads(s("ca-pub-123; script-src *"), s("1")).is_err());
         assert!(parse_ads(s("ca-pub-1234567890123456"), s("12a")).is_err());
         assert!(!csp(false).contains("googlesyndication") && csp(true).contains("googlesyndication"));
+        let page = with_ad_script("<html><head><title>x</title></head><body></body></html>", "ca-pub-1234567890123456");
+        assert!(page.contains("adsbygoogle.js?client=ca-pub-1234567890123456\" crossorigin=\"anonymous\"></script>\n  </head><body>"));
     }
 
     #[test]
